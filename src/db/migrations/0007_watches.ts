@@ -6,21 +6,21 @@ export const migration0007Watches: Migration = {
   sql: `
     -- Roadmap #89 (clerk follow-through): the database, not the clerk's
     -- memory, holds "what happens next" for a series of tasks. A watch names
-    -- an agent and/or roadmap item, the states that should wake the clerk,
-    -- and the ordered step list (a chain's length is the cap on wakes).
-    -- The herdr watcher plugin matches open watches on each pane event and
-    -- wakes the clerk pane, or records pending_wake=1 for the next catchup.
-    -- Nothing here dispatches agents or merges anything -- see DECISIONS.md.
+    -- an agent and/or roadmap item, the states of interest, and the ordered
+    -- step list (a chain's length bounds the work). The clerk POLLS with
+    -- 'ledger watch check' (read-only); nothing here types into a pane,
+    -- dispatches an agent or merges anything -- see DECISIONS.md.
     CREATE TABLE watches (
       id                  INTEGER PRIMARY KEY,
       project_id          INTEGER NOT NULL REFERENCES projects(id),
       agent_id            INTEGER REFERENCES agents(id),
+      -- internal roadmap id (stable across project-code changes); users see the key.
       roadmap_item_id     INTEGER REFERENCES roadmap(id),
       -- comma-separated subset of done|blocked|failed. blocked and failed
-      -- wake the clerk regardless of this list (never proceed mechanically).
+      -- always need the clerk's attention regardless of this list.
       on_states           TEXT NOT NULL DEFAULT 'done,blocked,failed',
       -- JSON array of step instructions, in order; steps[step_index] is the
-      -- instruction carried by the next wake.
+      -- instruction for the next step.
       steps               TEXT NOT NULL,
       step_index          INTEGER NOT NULL DEFAULT 0,
       -- 'pre-authorized' only if the human approved the whole series up
@@ -30,19 +30,11 @@ export const migration0007Watches: Migration = {
         CHECK (authorization_basis IS NULL OR authorization_basis = 'pre-authorized'),
       status              TEXT NOT NULL DEFAULT 'open'
         CHECK (status IN ('open', 'fired', 'expired', 'cancelled')),
-      -- 1 = the trigger fired but could not be delivered to the clerk pane
-      -- (see wake_reason); surfaced by 'ledger catchup'.
-      pending_wake        INTEGER NOT NULL DEFAULT 0 CHECK (pending_wake IN (0, 1)),
-      wake_agent_id       INTEGER REFERENCES agents(id),
-      wake_state          TEXT,
-      wake_outcome        TEXT,
-      wake_reason         TEXT,
-      wake_at             TEXT,
-      -- set once the wake prompt was actually delivered to the clerk pane;
-      -- the current step is then waiting on the clerk (fire/advance/rearm).
-      wake_sent_at        TEXT,
-      wake_count          INTEGER NOT NULL DEFAULT 0,
-      pending_surfaced_at TEXT,
+      -- Set by advance/rearm: agent state last changed at or before this is
+      -- already handled by the clerk and is ignored by 'watch check' (the
+      -- watcher freezes done/blocked rows, so a just-unblocked agent's row
+      -- still reads 'blocked' until it next reports).
+      acked_at            TEXT,
       expiry_surfaced_at  TEXT,
       created_at          TEXT NOT NULL DEFAULT (datetime('now')),
       expires_at          TEXT NOT NULL,

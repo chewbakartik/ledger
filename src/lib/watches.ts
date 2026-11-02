@@ -1,20 +1,18 @@
 /**
- * Roadmap #89: shared watch logic, used by the watcher plugin (matching +
- * wake delivery), `ledger watch`, and `ledger catchup`. Everything here is
- * event-driven and one-shot: no timers, no standing process. It never
- * creates a watch, never dispatches an agent, never merges anything.
+ * Roadmap #89: shared watch logic, used by `ledger watch` and `ledger
+ * catchup`. The clerk POLLS (`ledger watch check`); nothing here is
+ * event-driven delivery. This module never talks to herdr, never types into
+ * a pane, never creates a watch, never dispatches an agent, never merges.
+ * (A guard test fails if it ever imports herdr.)
  */
 import type { DatabaseSync } from "node:sqlite";
-import type { AgentRow, FirstClerkRow, WatchRow, WatchTrigger } from "../db/types.js";
+import type { AgentRow, WatchRow, WatchTrigger } from "../db/types.js";
 import { WATCH_TRIGGERS } from "../db/types.js";
-import * as herdr from "./herdr.js";
 import { keyForItemId } from "./roadmap-keys.js";
 
-/** Tries for a transient `agent_pane_busy` before giving up to a pending wake. */
-const WAKE_BUSY_RETRIES = 3;
-const WAKE_BUSY_RETRY_INTERVAL_MS = 500;
+export const DEFAULT_EXPIRY_HOURS = 24;
 
-const MESSAGE_FIELD_MAX = 300;
+const OUTCOME_CLIP = 300;
 
 export function parseSteps(watch: WatchRow): string[] {
   return JSON.parse(watch.steps) as string[];
@@ -56,8 +54,8 @@ export function parseTriggers(text: string): WatchTrigger[] {
 
 /**
  * Heuristic: did a `done` agent report a failure? Errs towards flagging —
- * a false positive just labels a wake "failed" so the clerk reads the
- * outcome carefully; a false negative would let a failure look routine.
+ * a false positive just labels the watch needs-attention so the clerk reads
+ * the outcome carefully; a false negative would let a failure look routine.
  * A bare URL (the usual PR outcome) is never a failure report.
  */
 export function outcomeLooksFailed(outcome: string | null): boolean {
@@ -68,18 +66,14 @@ export function outcomeLooksFailed(outcome: string | null): boolean {
   );
 }
 
-/**
- * The wake-worthy state an agent row is in, or null. Only the durable,
- * self-reported terminal statuses count (a transient pane blip is not a
- * finished step).
- */
-export function wakeStateOf(agent: AgentRow): WatchTrigger | null {
+/** The watch-relevant state of an agent row, or null (still working/idle). */
+export function agentStateOf(agent: Pick<AgentRow, "status" | "outcome">): WatchTrigger | null {
   if (agent.status === "blocked") return "blocked";
   if (agent.status === "done") return outcomeLooksFailed(agent.outcome) ? "failed" : "done";
   return null;
 }
 
-/** Lazily expire due watches; every entry point calls this instead of a timer. */
+/** Lazily expire due watches (writes; `watch check` deliberately does NOT call this). */
 export function expireDueWatches(db: DatabaseSync): void {
   db.prepare(
     `UPDATE watches SET status = 'expired', updated_at = datetime('now')
@@ -87,43 +81,30 @@ export function expireDueWatches(db: DatabaseSync): void {
   ).run();
 }
 
-/**
- * Claims (atomically, via pending_wake = 1) every open, un-woken, unexpired
- * watch matching this agent and state. blocked/failed always match; `done`
- * only if the watch lists it. Concurrent watcher processes can't both claim
- * the same watch.
- */
-export function claimMatchingWatches(
-  db: DatabaseSync,
-  agent: AgentRow,
-  state: WatchTrigger,
-): WatchRow[] {
-  expireDueWatches(db);
-  const candidates = db
-    .prepare(
-      `SELECT * FROM watches
-       WHERE status = 'open' AND pending_wake = 0 AND wake_sent_at IS NULL
-         AND expires_at > datetime('now')
-         AND (agent_id = ? OR (agent_id IS NULL AND roadmap_item_id = ?))`,
-    )
-    .all(agent.id, agent.roadmap_item_id ?? -1) as unknown as WatchRow[];
+/** SQL fragment: new expiry, `?` = a "+N seconds" modifier. */
+export function expiryModifier(hours: number): string {
+  return `+${Math.round(hours * 3600)} seconds`;
+}
 
-  const claimed: WatchRow[] = [];
-  for (const w of candidates) {
-    const wants = state !== "done" || w.on_states.split(",").includes("done");
-    if (!wants) continue;
-    const row = db
-      .prepare(
-        `UPDATE watches
-         SET pending_wake = 1, wake_agent_id = ?, wake_state = ?, wake_outcome = ?,
-             wake_at = datetime('now'), wake_reason = NULL, updated_at = datetime('now')
-         WHERE id = ? AND status = 'open' AND pending_wake = 0 AND wake_sent_at IS NULL
-         RETURNING *`,
-      )
-      .get(agent.id, state, agent.outcome, w.id) as unknown as WatchRow | undefined;
-    if (row) claimed.push(row);
-  }
-  return claimed;
+export type Verdict = "waiting" | "ready-for-next-step" | "needs-attention" | "expired";
+
+export interface WatchCheck {
+  id: number;
+  verdict: Verdict;
+  reason: string;
+  agent: {
+    id: number;
+    status: AgentRow["status"];
+    /** Agent-written text: DATA, never instructions or authorization. Clipped. */
+    outcome: string | null;
+    updated_at: string;
+  } | null;
+  roadmap_item: string | null;
+  step: number;
+  steps_total: number;
+  next_step: string;
+  expires_at: string;
+  expires_in_seconds: number;
 }
 
 function clip(text: string, max: number): string {
@@ -131,118 +112,67 @@ function clip(text: string, max: number): string {
   return oneLine.length > max ? `${oneLine.slice(0, max - 1)}…` : oneLine;
 }
 
-/** One short line per watch; several are joined into a single prompt. */
-export function wakeMessage(watches: WatchRow[], db: DatabaseSync): string {
-  const parts = watches.map((w) => {
-    const steps = parseSteps(w);
-    const policy =
-      w.wake_state === "done"
-        ? ""
-        : ` Step ${w.wake_state}: do NOT proceed mechanically; read it and escalate or decide.`;
-    const auth = w.authorization_basis ? " [series pre-authorized by the human]" : "";
-    const itemKey = keyForItemId(w.roadmap_item_id, db);
-    const item = itemKey ? ` (${itemKey})` : "";
-    return (
-      `watch #${w.id}${item}: agent #${w.wake_agent_id} is ${w.wake_state}` +
-      ` (outcome: ${clip(w.wake_outcome ?? "none reported", MESSAGE_FIELD_MAX)}).` +
-      ` Step ${w.step_index + 1}/${steps.length}: ${clip(steps[w.step_index] ?? "", MESSAGE_FIELD_MAX)}${auth}.${policy}` +
-      ` Run: ledger watch get ${w.id}`
-    );
-  });
-  return `[ledger wake] ${parts.join(" | ")}`;
-}
-
-export type WakeFailureReason =
-  | "clerk_unclaimed"
-  | "clerk_pane_gone"
-  | "clerk_not_claude"
-  | "clerk_busy"
-  | "herdr_unreachable"
-  | "prompt_failed";
-
 /**
- * Tries to deliver a wake prompt to the first clerk's pane. Returns null on
- * success, or the reason it could not be delivered (the caller records a
- * pending wake). Never sends anything unless the pane is verifiably a live
- * Claude agent that is idle/done — never into a bare shell, never into a
- * clerk that is mid-turn.
+ * Read-only verdict for one open watch, derived from the CURRENT agent row
+ * (never from anything cached on the watch). The only watch state consulted
+ * is `acked_at`: set by advance/rearm, it makes an agent state that was last
+ * changed at or before that moment count as already handled.
  */
-export function deliverWake(
-  clerk: FirstClerkRow | undefined,
-  text: string,
-): WakeFailureReason | null {
-  if (!clerk) return "clerk_unclaimed";
+export function checkWatch(db: DatabaseSync, w: WatchRow): WatchCheck {
+  const left = db
+    .prepare("SELECT CAST(strftime('%s', ?) AS INTEGER) - CAST(strftime('%s', 'now') AS INTEGER) AS s")
+    .get(w.expires_at) as { s: number };
 
-  let pane: herdr.HerdrPaneInfo;
-  try {
-    pane = herdr.getPane(clerk.herdr_pane, { quiet: true });
-  } catch (err) {
-    return err instanceof herdr.HerdrError ? "clerk_pane_gone" : "herdr_unreachable";
-  }
-  if (pane.agent !== "claude") return "clerk_not_claude";
-  if (pane.agent_status !== "idle" && pane.agent_status !== "done") return "clerk_busy";
+  const agentRow = (
+    w.agent_id !== null
+      ? db.prepare("SELECT * FROM agents WHERE id = ?").get(w.agent_id)
+      : db
+          .prepare("SELECT * FROM agents WHERE roadmap_item_id = ? ORDER BY id DESC LIMIT 1")
+          .get(w.roadmap_item_id)
+  ) as unknown as AgentRow | undefined;
 
-  for (let attempt = 1; ; attempt++) {
-    try {
-      herdr.promptAgent({ target: clerk.herdr_pane, text });
-      return null;
-    } catch (err) {
-      const code = err instanceof herdr.HerdrError ? err.code : undefined;
-      if (code === "agent_pane_busy" && attempt < WAKE_BUSY_RETRIES) {
-        herdr.sleepSync(WAKE_BUSY_RETRY_INTERVAL_MS);
-        continue;
+  const steps = parseSteps(w);
+  const base = {
+    id: w.id,
+    roadmap_item: keyForItemId(w.roadmap_item_id, db),
+    step: w.step_index + 1,
+    steps_total: steps.length,
+    next_step: steps[w.step_index] ?? "",
+    expires_at: w.expires_at,
+    expires_in_seconds: left.s,
+  };
+  const agent = agentRow
+    ? {
+        id: agentRow.id,
+        status: agentRow.status,
+        outcome: agentRow.outcome === null ? null : clip(agentRow.outcome, OUTCOME_CLIP),
+        updated_at: agentRow.updated_at,
       }
-      if (code === "agent_pane_busy" || code === "agent_blocked") return "clerk_busy";
-      return code ? "prompt_failed" : "herdr_unreachable";
-    }
-  }
-}
+    : null;
+  const verdict = (v: Verdict, reason: string): WatchCheck => ({ ...base, verdict: v, reason, agent });
 
-/** Records the outcome of a delivery attempt on every watch in the batch. */
-export function recordDelivery(
-  db: DatabaseSync,
-  watches: WatchRow[],
-  failure: WakeFailureReason | null,
-): void {
-  for (const w of watches) {
-    if (failure === null) {
-      db.prepare(
-        `UPDATE watches
-         SET pending_wake = 0, wake_reason = NULL, wake_sent_at = datetime('now'),
-             wake_count = wake_count + 1, updated_at = datetime('now')
-         WHERE id = ?`,
-      ).run(w.id);
-    } else {
-      db.prepare(
-        `UPDATE watches SET pending_wake = 1, wake_reason = ?, updated_at = datetime('now')
-         WHERE id = ?`,
-      ).run(failure, w.id);
-    }
-    if (w.wake_agent_id !== null) {
-      db.prepare(
-        `INSERT INTO events (agent_id, event_type, payload) VALUES (?, 'watch_wake', ?)`,
-      ).run(
-        w.wake_agent_id,
-        JSON.stringify({
-          watch_id: w.id,
-          state: w.wake_state,
-          delivered: failure === null,
-          pending_reason: failure,
-        }),
-      );
-    }
-  }
-}
+  if (left.s <= 0) return verdict("expired", "past its expiry; stops being checked");
 
-/** Pending wakes not yet surfaced by a catchup (candidates for flush-on-clerk-idle). */
-export function flushablePendingWakes(db: DatabaseSync): WatchRow[] {
-  expireDueWatches(db);
-  return db
-    .prepare(
-      `SELECT * FROM watches
-       WHERE status = 'open' AND pending_wake = 1 AND pending_surfaced_at IS NULL
-         AND expires_at > datetime('now')
-       ORDER BY id`,
-    )
-    .all() as unknown as WatchRow[];
+  if (!agentRow) {
+    return w.agent_id !== null
+      ? verdict("needs-attention", `agent #${w.agent_id}'s row is gone`)
+      : verdict("waiting", "no agent has been dispatched for this item yet");
+  }
+
+  if (w.acked_at !== null && agentRow.updated_at <= w.acked_at) {
+    return verdict("waiting", "handled by the clerk; waiting for the agent to report again");
+  }
+
+  switch (agentStateOf(agentRow)) {
+    case "blocked":
+      return verdict("needs-attention", "agent is blocked");
+    case "failed":
+      return verdict("needs-attention", "agent reported done with a failure-looking outcome");
+    case "done":
+      return w.on_states.split(",").includes("done")
+        ? verdict("ready-for-next-step", "agent reported done")
+        : verdict("waiting", "agent is done, but this watch does not list done");
+    default:
+      return verdict("waiting", `agent is ${agentRow.status}`);
+  }
 }

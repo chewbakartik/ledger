@@ -153,8 +153,8 @@ function printFollowThroughNoteOnce(): void {
   if (existsSync(marker)) return;
   console.log(
     "\nNote: you can ask the clerk at any time to add follow-through monitoring " +
-      "for a series of tasks (ledger watch) -- when an agent finishes, the clerk " +
-      "is woken to dispatch the next step without you prompting it. It uses " +
+      "for a series of tasks (ledger watch) -- the clerk then checks on a schedule " +
+      "and carries on to the next step without you prompting it. It uses " +
       "more tokens, so it is only added when you ask.",
   );
   try {

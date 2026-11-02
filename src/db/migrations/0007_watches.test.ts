@@ -54,8 +54,10 @@ test("watches constraints: needs an agent or item; status/trigger enums; default
   const w = db.prepare("SELECT * FROM watches WHERE id = 1").get() as Record<string, unknown>;
   assert.equal(w["status"], "open");
   assert.equal(w["on_states"], "done,blocked,failed");
-  assert.equal(w["pending_wake"], 0);
   assert.equal(w["step_index"], 0);
+  assert.equal(w["acked_at"], null);
+  const cols = db.prepare("PRAGMA table_info(watches)").all().map((c) => c["name"] as string);
+  assert.ok(!cols.some((c) => c.startsWith("wake_") || c.startsWith("pending_")), "no wake/pending columns");
 });
 
 test("rollback to v6 drops watches; re-upgrade works; v6 data survives", () => {

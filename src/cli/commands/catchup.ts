@@ -7,7 +7,7 @@ import { getPane, HerdrError, readPane } from "../../lib/herdr.js";
 import { keyForItemId, presentAgent, presentRoadmap, provisionalCodesNotice, provisionalProjects } from "../../lib/roadmap-keys.js";
 import { packageVersion } from "../../lib/package-info.js";
 import { checkForUpdate, formatUpdateNotice, type UpdateInfo } from "../../lib/update-check.js";
-import { expireDueWatches, parseSteps, presentWatch } from "../../lib/watches.js";
+import { checkWatch, expireDueWatches, parseSteps, presentWatch } from "../../lib/watches.js";
 import { printJson } from "../format.js";
 import { getProjectByName } from "./projects.js";
 
@@ -130,9 +130,8 @@ function describeWatch(w: WatchRow, db: DatabaseSync): string {
   ]
     .filter(Boolean)
     .join("+");
-  const sent = w.wake_sent_at ? " [woken, awaiting clerk]" : "";
   return (
-    `watch #${w.id} on ${target} step ${w.step_index + 1}/${steps.length}${sent}: ` +
+    `watch #${w.id} on ${target} step ${w.step_index + 1}/${steps.length}: ` +
     `${shortLabel(steps[w.step_index] ?? "")} (expires ${w.expires_at})`
   );
 }
@@ -247,33 +246,21 @@ export function registerCatchupCommand(program: Command): void {
         " ORDER BY CASE priority WHEN 'high' THEN 0 WHEN 'normal' THEN 1 ELSE 2 END, id";
       const roadmap = db.prepare(roadmapSql).all(...roadmapParams) as unknown as RoadmapRow[];
 
-      // Roadmap #89: what happens next lives in the DB. Open watches,
-      // pending (undelivered) wakes, and watches that expired since the last
-      // catchup -- so a post-compaction or fresh clerk re-learns it here.
+      // Roadmap #89: what happens next lives in the DB. Open watches (with
+      // their current verdict) and watches that expired since the last
+      // catchup, so a post-compaction or fresh clerk re-learns it here.
       expireDueWatches(db);
       const watchScope = project ? " AND project_id = ?" : "";
       const watchParams: SQLInputValue[] = project ? [project.id] : [];
       const openWatches = db
-        .prepare(
-          `SELECT * FROM watches WHERE status = 'open' AND pending_wake = 0${watchScope} ORDER BY id`,
-        )
-        .all(...watchParams) as unknown as WatchRow[];
-      const pendingWakes = db
-        .prepare(
-          `SELECT * FROM watches WHERE status = 'open' AND pending_wake = 1${watchScope} ORDER BY id`,
-        )
+        .prepare(`SELECT * FROM watches WHERE status = 'open'${watchScope} ORDER BY id`)
         .all(...watchParams) as unknown as WatchRow[];
       const expiredWatches = db
         .prepare(
           `SELECT * FROM watches WHERE status = 'expired' AND expiry_surfaced_at IS NULL${watchScope} ORDER BY id`,
         )
         .all(...watchParams) as unknown as WatchRow[];
-      // Surfacing marks them seen: a pending wake the clerk has now read is
-      // not re-prompted when the clerk pane next settles, and an expiry is
-      // reported once.
-      for (const w of pendingWakes) {
-        db.prepare("UPDATE watches SET pending_surfaced_at = datetime('now') WHERE id = ?").run(w.id);
-      }
+      // Surfacing marks an expiry seen: it is reported once.
       for (const w of expiredWatches) {
         db.prepare("UPDATE watches SET expiry_surfaced_at = datetime('now') WHERE id = ?").run(w.id);
       }
@@ -302,8 +289,7 @@ export function registerCatchupCommand(program: Command): void {
         events,
         roadmap: roadmap.map((r) => presentRoadmap(r, db)),
         watches: {
-          open: openWatches.map((w) => presentWatch(w, db)),
-          pending_wakes: pendingWakes.map((w) => presentWatch(w, db)),
+          open: openWatches.map((w) => ({ ...presentWatch(w, db), check: checkWatch(db, w) })),
           expired_since_last_catchup: expiredWatches.map((w) => presentWatch(w, db)),
         },
         update_available: updateAvailable,
@@ -366,14 +352,8 @@ export function registerCatchupCommand(program: Command): void {
       }
 
       console.log(`\nWatches open (${openWatches.length}):`);
-      for (const w of openWatches) console.log(`  ${describeWatch(w, db)}`);
-      console.log(`\nPending wakes (${pendingWakes.length}) -- the clerk pane couldn't take these:`);
-      for (const w of pendingWakes) {
-        console.log(`  ${describeWatch(w, db)}`);
-        console.log(
-          `      agent #${w.wake_agent_id} is ${w.wake_state} (outcome: ${w.wake_outcome ?? "none reported"}); ` +
-            `undelivered because ${w.wake_reason ?? "unknown"}`,
-        );
+      for (const w of openWatches) {
+        console.log(`  ${describeWatch(w, db)} -- ${checkWatch(db, w).verdict}`);
       }
       console.log(`\nWatches expired since last catchup (${expiredWatches.length}):`);
       for (const w of expiredWatches) console.log(`  ${describeWatch(w, db)} (expired ${w.expires_at})`);

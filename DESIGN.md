@@ -228,8 +228,7 @@ CREATE TABLE events (
 );
 
 -- Added later (roadmap #89, migration 0007): watches -- follow-through intent
--- (agent/roadmap item, trigger states, ordered steps, expiry, pending-wake
--- marker). Full DDL in src/db/migrations/0007_watches.ts.
+-- (agent/roadmap item, states of interest, ordered steps, expiry). Full DDL in src/db/migrations/0007_watches.ts.
 
 CREATE TABLE first_clerk (
   id            INTEGER PRIMARY KEY CHECK (id = 1), -- single row
@@ -274,14 +273,15 @@ No independent uptime story, no polling interval to tune. If herdr isn't
 running, this plugin simply never fires — which is the correct behavior,
 since no agents can be running either.
 
-**Follow-through (roadmap #89).** The same one-shot hook also checks open
-rows in the `watches` table (DB-stored next-step intent; see `LEDGER.md`,
-"Follow-through watches"). When the event leaves a watched agent `done`,
-`blocked`, or done-with-a-failed-outcome, it wakes the clerk's pane with a
-short `herdr agent prompt` — only if that pane is a live, idle Claude agent;
-otherwise it records a pending wake that the next `ledger catchup` surfaces.
-It still has no standing process, never dispatches an agent, never merges,
-never creates a watch, and never notifies the human. See `DECISIONS.md`.
+**Follow-through (roadmap #89).** The watcher is unchanged by this: it
+records agent status and nothing else, and never types into any pane (text
+typed into a pane carries the human's authority; it must also stay
+agent-neutral). Follow-through is clerk-driven polling instead: the
+`watches` table holds DB-stored next-step intent (see `LEDGER.md`,
+"Follow-through watches"), and the clerk runs the read-only `ledger watch
+check` on an interval with its own harness scheduler, falling back to
+`ledger catchup`. Still no daemon, no dispatch, no merging. See
+`DECISIONS.md`.
 
 ## Dispatch flow
 
