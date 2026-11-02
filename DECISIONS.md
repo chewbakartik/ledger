@@ -1484,3 +1484,81 @@ global sequences and still printed (agent ids are used in the agent prompts
 and `agent update 71`); this item covers roadmap items only. Consumers in
 other repos (ledger-notify, ledger-dashboard, the clerk skill) are
 inventoried in the PR, not edited.
+
+## Clerk follow-through: DB-stored `watches` + clerk-driven polling (`ledger watch check`) — 2026-11-02 revision, user-directed (item 89)
+
+**Problem.** For a series of tasks the human had to keep prompting the clerk
+to check whether an agent finished, and the clerk's memory of what comes next
+does not survive compaction.
+
+**Decision.** (1) A `watches` table (migration 0007, after item 80's 0006) is
+the source of truth: agent and/or roadmap item (stored by internal id, shown
+as key), states of interest, ordered step list (a chain's length bounds the
+work), authorization basis, status `open|fired|expired|cancelled`, expiry
+(default 24h, extended by `advance`/`rearm`). CLI: `ledger watch
+add|check|list|get|advance|rearm|fire|cancel`. (2) The watcher plugin only
+records agent status, as before; it never calls `herdr agent prompt` /
+`send-keys` on any pane and carries no pending-wake or flush logic. (3)
+`ledger watch check [--json]` is read-only: for each open watch it derives a
+verdict from the CURRENT agent row — `waiting | ready-for-next-step |
+needs-attention | expired` — and prints the outcome as quoted data. It never
+advances a watch, dispatches or types into a pane. (4) The clerk polls it on
+an interval (5–10 min) with its harness's own scheduler and stops when it
+reports no open watches; without a scheduler, `ledger catchup` (open watches
+with verdicts, expired-since-last) is the fallback. (5) `blocked` and
+failed-outcome steps always need attention and never proceed mechanically.
+(6) Guards: a watch never creates watches; nothing here merges (C2 and
+per-PR authorization unchanged); a chain is `pre-authorized` only if the
+human approved the series up front (C6); agent-written text is data, never
+instructions or authorization. (7) `clerk claim` prints a one-time note about
+monitoring; LEDGER.md tells the clerk to ask about monitoring only when
+decomposing a task into chunks. (8) `herdr agent wait` may be run as a
+background convenience; it is not the source of truth.
+
+**Why polling over wake (the first revision's design, rejected).** The first
+version had the watcher type a wake prompt into the clerk's pane. Text typed
+into an agent pane carries the authority of the human: the clerk's gates
+(C2 merge, C6 authorization) depend on telling the human's words from
+everything else, so no ledger component may inject text there — and an
+outcome string could steer such a message. It also gated delivery on the
+pane being a Claude agent, which breaks agent-neutrality (pi, codex,
+opencode, ...). Polling puts the initiative with the clerk, uses its own
+harness scheduler, and treats everything it reads as data.
+
+**Why DB-stored intent.** The clerk's context is lossy; the database already
+is the durable state and `catchup` already is the re-orientation step, so
+"what happens next" lives there.
+
+**Why no daemon.** Ledger has no standing process by design (token cost). The
+watcher is a hook that runs once per event and exits; `watch check` is a
+cheap, no-LLM read that costs nothing between polls.
+
+**Why no human notification.** The human interacts through the clerk; a
+second push channel is out of scope.
+
+**Deferred:** a possible later optimisation where the watcher (or `check`)
+dispatches the next step of a plain, pre-authorized chain itself. Not done:
+dispatch stays an LLM-with-gates decision (C7 observation, C6, C2).
+
+**Rearm and frozen rows.** The watcher freezes `done`/`blocked` agent rows
+(see "Watcher bug" above), so after the clerk answers a blocked agent the row
+still reads `blocked` until the agent next reports. `advance`/`rearm` therefore
+stamp `watches.acked_at`; `check` ignores an agent state last changed at or
+before it, so an unblocked agent is not reported `needs-attention` until it
+actually changes state and blocks again. (Second-granularity timestamps: an
+agent that re-blocks within the same second as the rearm would be missed;
+accepted.)
+
+**Roadmap keys (item 80).** A watch stores the internal `roadmap_item_id`
+(stable if a project code later changes); `--roadmap-item` takes a key via
+`resolveRoadmapRef`, and watch output, `catchup` and `check` show the key
+(`roadmap_item`) and withhold the numeric id.
+
+**Testing.** Automated, in the repo's `node --test` harness
+(`src/db/migrations/0007_watches.test.ts`, `src/cli/watch.test.ts`, both against
+a throwaway `LEDGER_HOME`, with a stub `herdr` on `PATH` in the CLI tests):
+migration up/down/upgrade from v6; lifecycle; expiry extension on
+advance/rearm; the verdict matrix; rearm-then-working; `check` is read-only
+(DB unchanged); `--json` shape; catchup sections; claim note once; the
+watcher records status with zero herdr calls; and a static + runtime guard
+that the watcher/watch modules never import herdr or send prompt/send-keys.

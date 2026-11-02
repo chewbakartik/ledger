@@ -227,6 +227,9 @@ CREATE TABLE events (
   created_at  TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
+-- Added later (roadmap #89, migration 0007): watches -- follow-through intent
+-- (agent/roadmap item, states of interest, ordered steps, expiry). Full DDL in src/db/migrations/0007_watches.ts.
+
 CREATE TABLE first_clerk (
   id            INTEGER PRIMARY KEY CHECK (id = 1), -- single row
   session_id    TEXT NOT NULL,
@@ -269,6 +272,16 @@ standing process — it's a small script that:
 No independent uptime story, no polling interval to tune. If herdr isn't
 running, this plugin simply never fires — which is the correct behavior,
 since no agents can be running either.
+
+**Follow-through (roadmap #89).** The watcher is unchanged by this: it
+records agent status and nothing else, and never types into any pane (text
+typed into a pane carries the human's authority; it must also stay
+agent-neutral). Follow-through is clerk-driven polling instead: the
+`watches` table holds DB-stored next-step intent (see `LEDGER.md`,
+"Follow-through watches"), and the clerk runs the read-only `ledger watch
+check` on an interval with its own harness scheduler, falling back to
+`ledger catchup`. Still no daemon, no dispatch, no merging. See
+`DECISIONS.md`.
 
 ## Dispatch flow
 
