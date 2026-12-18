@@ -1484,3 +1484,26 @@ global sequences and still printed (agent ids are used in the agent prompts
 and `agent update 71`); this item covers roadmap items only. Consumers in
 other repos (ledger-notify, ledger-dashboard, the clerk skill) are
 inventoried in the PR, not edited.
+
+## Herdr ids are correctable via the CLI — 2026-12-18, user-directed (item 126)
+
+After restarts herdr reused workspace/pane ids, so 14 old `done` rows shared
+a pane with newer agents (releasing one would have closed the wrong tab), and
+the clerk had to edit SQLite by hand. **User decision:** pane ids are
+correctable via the CLI (`ledger agent update --workspace/--tab/--pane`);
+direct SQLite edits are no longer an acceptable repair path.
+
+Implementation choices:
+
+- **Any other holder blocks a repoint**, `done` rows included: a `done` row
+  may keep an outdated reference only with the `stale:` prefix, and ledger
+  can't tell an outdated one from a `done` agent whose pane is still live.
+  No force flag; `--pane stale` on the holder is the way through.
+- **`--pane stale` prefixes all three ids**, because `agent release` closes
+  `herdr_tab` — a retired pane with a live-looking tab id is still a hazard.
+- **A verified change takes unpassed tab/workspace from herdr** and refuses
+  passed ones that disagree, for the same reason.
+- **`catchup` only reports.** "Missing" covers non-`done` rows only (a `done`
+  row with a closed pane is the normal released state). A pane that exists
+  but sits in a different tab than recorded is not reported.
+- No migration and no new status: the prefix lives in the existing columns.

@@ -3,6 +3,7 @@ import type { SQLInputValue } from "node:sqlite";
 import { getDb } from "../../db/client.js";
 import type { AgentRow, EventRow, FirstClerkRow, RoadmapRow } from "../../db/types.js";
 import { ROADMAP_TERMINAL_STATUSES } from "../../db/types.js";
+import { findPaneMismatches, isStale } from "../../lib/agent-panes.js";
 import { getPane, HerdrError, readPane } from "../../lib/herdr.js";
 import { presentAgent, presentRoadmap, provisionalCodesNotice, provisionalProjects } from "../../lib/roadmap-keys.js";
 import { packageVersion } from "../../lib/package-info.js";
@@ -202,8 +203,14 @@ export function registerCatchupCommand(program: Command): void {
       const doneAgents = db.prepare(doneSql).all(...doneParams) as unknown as AgentRow[];
       const { entries: doneWithLivePane, globalNote: donePaneGlobalNote } =
         opts.idlePaneLines > 0
-          ? findDoneAgentsWithLivePane(doneAgents)
+          ? findDoneAgentsWithLivePane(doneAgents.filter((a) => !isStale(a.herdr_pane)))
           : { entries: [], globalNote: null };
+
+      // Item 126: report (never fix) rows whose herdr pane is gone or shared.
+      const { mismatches, note: paneMismatchNote } = findPaneMismatches(db, {
+        ...(project ? { projectId: project.id } : {}),
+        useHerdr: opts.idlePaneLines > 0,
+      });
 
       let events: EventRow[] = [];
       if (since) {
@@ -252,6 +259,8 @@ export function registerCatchupCommand(program: Command): void {
         idle_pane_read_note: idlePaneGlobalNote,
         done_with_live_pane: doneWithLivePane.map((e) => ({ ...e, agent: presentAgent(e.agent, db) })),
         done_pane_read_note: donePaneGlobalNote,
+        pane_mismatches: mismatches,
+        pane_mismatch_note: paneMismatchNote,
         events,
         roadmap: roadmap.map((r) => presentRoadmap(r, db)),
         update_available: updateAvailable,
@@ -302,6 +311,17 @@ export function registerCatchupCommand(program: Command): void {
             `herdr_status=${herdr_agent_status} — ${shortLabel(agent.task_description)} ` +
             `(follow-up candidate: ledger agent followup ${agent.id} --task ... --authorization ...)`,
         );
+      }
+      if (mismatches.length > 0 || paneMismatchNote) {
+        console.log(`\nPane mismatches (${mismatches.length}):`);
+        if (paneMismatchNote) console.log(`  (${paneMismatchNote})`);
+        for (const m of mismatches) {
+          const who = m.agents
+            .map((a) => `#${a.id} [${projectLabel(a.project_id)}] ${a.status}`)
+            .join(", ");
+          console.log(`  ${m.pane} ${m.kind}: ${who}`);
+          for (const s of m.suggestions) console.log(`      ${s}`);
+        }
       }
       console.log(`\nEvents (${events.length}):`);
       for (const e of events) {

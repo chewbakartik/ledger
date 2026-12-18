@@ -188,6 +188,14 @@ silently excluded, not reported as an error, per C7. `--json`'s
 case. Governed by the same `--idle-pane-lines` flag as idle tails — `0`
 disables both.
 
+`catchup` also prints a "Pane mismatches" section, only when there is
+something to report: a non-`done` agent whose pane herdr doesn't know
+(`missing`), or one pane id held by two or more rows where one isn't `done`
+or the pane exists (`shared`), each with a suggested `ledger agent update`
+command. Nothing is auto-fixed. `--json` carries `pane_mismatches` and
+`pane_mismatch_note`; `--idle-pane-lines 0` skips the herdr calls, so only
+collisions involving a non-`done` agent are reported.
+
 `catchup` also checks (item 42) whether a newer `@devwithdavid/ledger` npm
 version exists — a plain-text notice after the normal output in
 human-readable mode, or the top-level `update_available` JSON key
@@ -498,8 +506,26 @@ Other agent commands:
 ledger agent list [--status <status>] [--project <name>] [--json]
 ledger agent get <id>
 ledger agent update <id> [--status <status>] [--outcome <text>]
+                    [--workspace <id>] [--tab <id>] [--pane <id>|stale] [--no-verify]
 ledger agent release <id> [--force]
 ```
+
+`agent update` needs at least one of those values. `--workspace`/`--tab`/
+`--pane` repair the recorded herdr ids (herdr reuses them after a restart, so
+a row can end up naming another agent's pane, or nothing) — use this, never a
+direct SQLite edit:
+
+- Ids must look like `w14`, `w14:t2`, `w14:p1`, with tab and pane in the
+  row's workspace. herdr must know the pane; a `--tab`/`--workspace` that
+  disagrees with herdr is refused, and any you leave out is taken from herdr.
+  `--no-verify` skips the herdr check (then pass all the ids that change).
+- A pane another row holds is refused. If the holder is `done` and its
+  reference is outdated, retire it first.
+- `--pane stale` retires a row's ids by prefixing all three with `stale:`;
+  `--pane <id>` later gives it real ones again.
+- Every id change appends a dated old → new note to the row's `outcome` (and
+  records it on the `manual_update` event, which survives a later
+  `--outcome` replacing the text). Passing the current values changes nothing.
 
 `agent release` first proves the work's survival (gate C3): `durable`
 (worktree clean, and every commit on its checked-out branch is on a
