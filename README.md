@@ -108,6 +108,14 @@ ledger agent dispatch --project myproj --task "Implement X" --roadmap-item MYP-1
 ledger catchup
 ```
 
+If a restart left an agent row pointing at the wrong herdr pane (`ledger
+catchup` lists these as "Pane mismatches"), repair it from the CLI:
+
+```sh
+ledger agent update 26 --pane stale     # retire dead ids, keeping them on record
+ledger agent update 97 --pane w16:p1    # point an agent at its real pane
+```
+
 Run `ledger --help`, or any subcommand with `--help`, for the full flag
 reference.
 

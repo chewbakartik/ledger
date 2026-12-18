@@ -11,6 +11,7 @@ import type {
   CodingAgentKind,
   ProjectRow,
 } from "../../db/types.js";
+import { idChangeNote, planIdChange, rowIds } from "../../lib/agent-panes.js";
 import { trustClaudeWorktree } from "../../lib/claude-trust.js";
 import * as herdr from "../../lib/herdr.js";
 import { keyForItemId, presentAgent, resolveRoadmapRef } from "../../lib/roadmap-keys.js";
@@ -374,35 +375,97 @@ export function registerAgentCommands(program: Command): void {
 
   agent
     .command("update <id>")
-    .description("update an agent's status and/or outcome")
+    .description("update an agent's status, outcome and/or herdr ids")
     .option("--status <status>", `new status (${VALID_STATUSES.join("|")})`)
     .option("--outcome <text>", "pr_url | branch name | report path")
-    .action((id: string, opts: { status?: string; outcome?: string }) => {
-      if (opts.status) assertValidStatus(opts.status);
-      const db = getDb();
-      const existing = getAgentById(Number(id));
+    .option("--workspace <id>", "repair the recorded herdr workspace id (e.g. w14)")
+    .option("--tab <id>", "repair the recorded herdr tab id (e.g. w14:t2)")
+    .option(
+      "--pane <id>",
+      "repair the recorded herdr pane id (e.g. w14:p1), or 'stale' to retire all three ids",
+    )
+    .option("--no-verify", "don't check with herdr that the target pane exists")
+    .action(
+      (
+        id: string,
+        opts: {
+          status?: string;
+          outcome?: string;
+          workspace?: string;
+          tab?: string;
+          pane?: string;
+          verify: boolean;
+        },
+      ) => {
+        const { status, outcome, workspace, tab, pane } = opts;
+        if ([status, outcome, workspace, tab, pane].every((v) => v === undefined)) {
+          throw new Error("nothing to update: pass --status, --outcome, --workspace, --tab or --pane");
+        }
+        if (status !== undefined) assertValidStatus(status);
+        const db = getDb();
+        const existing = getAgentById(Number(id));
 
-      const row = db
-        .prepare(
-          `UPDATE agents
-           SET status = ?, outcome = ?, updated_at = datetime('now')
-           WHERE id = ?
-           RETURNING *`,
-        )
-        .get(
-          opts.status ?? existing.status,
-          opts.outcome ?? existing.outcome,
-          Number(id),
-        ) as unknown as AgentRow;
+        const wantsIds = [workspace, tab, pane].some((v) => v !== undefined);
+        const next = wantsIds
+          ? planIdChange(
+              db,
+              existing,
+              {
+                ...(workspace !== undefined ? { workspace } : {}),
+                ...(tab !== undefined ? { tab } : {}),
+                ...(pane !== undefined ? { pane } : {}),
+              },
+              opts.verify,
+            )
+          : null;
+        if (wantsIds && !next) {
+          console.error(`agent #${existing.id}: herdr ids already as requested — no id change`);
+          if (status === undefined && outcome === undefined) {
+            printJson(presentAgent(existing, db));
+            return;
+          }
+        }
 
-      if (opts.status || opts.outcome) {
+        const ids = next ?? rowIds(existing);
+        let newOutcome = outcome ?? existing.outcome;
+        if (next) {
+          const note = idChangeNote(rowIds(existing), next, opts.verify);
+          newOutcome = newOutcome ? `${newOutcome}\n${note}` : note;
+        }
+
+        const row = db
+          .prepare(
+            `UPDATE agents
+             SET status = ?, outcome = ?, herdr_workspace = ?, herdr_tab = ?, herdr_pane = ?,
+                 updated_at = datetime('now')
+             WHERE id = ?
+             RETURNING *`,
+          )
+          .get(
+            status ?? existing.status,
+            newOutcome,
+            ids.workspace,
+            ids.tab,
+            ids.pane,
+            existing.id,
+          ) as unknown as AgentRow;
+
+        // The event keeps the old/new ids even if a later --outcome
+        // replaces the note.
         db.prepare(
           `INSERT INTO events (agent_id, event_type, payload) VALUES (?, 'manual_update', ?)`,
-        ).run(row.id, JSON.stringify({ status: opts.status, outcome: opts.outcome }));
-      }
+        ).run(
+          row.id,
+          JSON.stringify({
+            status,
+            outcome,
+            ...(next ? { herdr_ids: { from: rowIds(existing), to: next, verified: opts.verify && pane !== "stale" } } : {}),
+          }),
+        );
 
-      printJson(presentAgent(row, db));
-    });
+        printJson(presentAgent(row, db));
+      },
+    );
 
   agent
     .command("release <id>")
